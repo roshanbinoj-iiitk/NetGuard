@@ -6,7 +6,7 @@ on:
 
 jobs:
   build-and-test:
-    name: ${{ matrix.compiler }}
+    name: ${{ matrix.compiler }} (ASan+UBSan)
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -25,8 +25,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build libgtest-dev tcpdump
 
       # Newer runner kernels randomise mmap more than older ASan runtimes expect.
-      - name: Make ASan-friendly
-        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      # Ubuntu 24.04 also blocks unprivileged user namespaces by default; the
+      # live-capture unit tests need them (they skip themselves otherwise).
+      - name: Kernel settings for ASan and user namespaces
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Configure
         run: >
@@ -40,5 +44,63 @@ jobs:
       - name: Build
         run: cmake --build build
 
-      - name: Tests (GoogleTest + tcpdump comparison)
+      - name: Tests (GoogleTest + tcpdump comparison, under ASan+UBSan)
         run: ctest --test-dir build --output-on-failure
+
+  live-lab:
+    name: live capture in the namespace lab
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build tcpdump iputils-ping curl
+      - name: Build netguard-cli
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNETGUARD_BUILD_TESTS=OFF
+          cmake --build build --target netguard-cli
+      - name: Lab up, live AF_PACKET capture vs recording and tcpdump
+        run: |
+          sudo lab/setup.sh
+          sudo lab/live_check.sh build/netguard-cli
+          sudo lab/teardown.sh
+
+  fuzz-smoke:
+    name: libFuzzer smoke (60 s per harness)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang libclang-rt-dev
+          sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Build fuzzers
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_COMPILER=clang++ -DNETGUARD_FUZZ=ON
+          cmake --build build
+      - name: Fuzz
+        run: scripts/fuzz.sh build 60 fuzz-out
+      - name: Keep findings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings
+          path: fuzz-out/
+
+  bench:
+    name: benchmark builds and runs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build
+      - name: Build and run once (numbers on shared runners are not meaningful)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNETGUARD_BENCH=ON -DNETGUARD_BUILD_TESTS=OFF
+          cmake --build build --target bench_decode
+          build/bench/bench_decode --benchmark_min_time=0.05s
