@@ -42,11 +42,11 @@ Packet decode(const Bytes& b) {
 }
 
 std::string line(const Bytes& b) {
-    PcapRecord rec;
-    rec.ts_sec = 1731220000;
-    rec.ts_frac = 123456;
-    rec.orig_len = static_cast<std::uint32_t>(b.size());
-    return format_packet_line(rec, TimestampResolution::Micro, decode(b));
+    PacketMeta meta;
+    meta.ts_sec = 1731220000;
+    meta.ts_frac = 123456;
+    meta.caplen = meta.wire_len = static_cast<std::uint32_t>(b.size());
+    return format_packet_line(meta, decode(b));
 }
 
 // ICMP echo request 10.10.1.2 -> 10.10.2.2, 8-byte ICMP header, no data.
@@ -84,39 +84,39 @@ const Bytes kUdpFrame = concat({ethernet(0x0800),
 
 TEST(Decode, IcmpEchoRequest) {
     const Packet p = decode(kIcmpFrame);
-    EXPECT_EQ(p.error, DecodeError::None);
+    EXPECT_EQ(p.error, ParseError::None);
     ASSERT_TRUE(p.ipv4);
-    EXPECT_EQ(p.ipv4->src, 0x0a0a0102U);
-    EXPECT_EQ(p.ipv4->dst, 0x0a0a0202U);
-    EXPECT_EQ(p.ipv4->protocol, kProtoIcmp);
+    EXPECT_EQ(p.ipv4->src(), 0x0a0a0102U);
+    EXPECT_EQ(p.ipv4->dst(), 0x0a0a0202U);
+    EXPECT_EQ(p.ipv4->protocol(), kProtoIcmp);
     ASSERT_TRUE(p.icmp);
-    EXPECT_EQ(p.icmp->type, 8);
-    EXPECT_EQ(p.icmp->code, 0);
+    EXPECT_EQ(p.icmp->type(), 8);
+    EXPECT_EQ(p.icmp->code(), 0);
     EXPECT_EQ(line(kIcmpFrame),
               "1731220000.123456 IPv4 ICMP 10.10.1.2 -> 10.10.2.2 type=8 code=0 len=42");
 }
 
 TEST(Decode, TcpSyn) {
     const Packet p = decode(kSynFrame);
-    EXPECT_EQ(p.error, DecodeError::None);
+    EXPECT_EQ(p.error, ParseError::None);
     ASSERT_TRUE(p.tcp);
-    EXPECT_EQ(p.tcp->src_port, 51234);
-    EXPECT_EQ(p.tcp->dst_port, 80);
-    EXPECT_EQ(p.tcp->flags, netguard::kTcpSyn);
-    EXPECT_EQ(p.tcp->header_len, 20);
-    EXPECT_EQ(p.tcp->payload_len, 0U);
+    EXPECT_EQ(p.tcp->src_port(), 51234);
+    EXPECT_EQ(p.tcp->dst_port(), 80);
+    EXPECT_EQ(p.tcp->flags(), netguard::kTcpSyn);
+    EXPECT_EQ(p.tcp->header_len(), 20);
+    EXPECT_EQ(p.payload_len, 0U);
     EXPECT_EQ(line(kSynFrame),
               "1731220000.123456 IPv4 TCP 10.10.1.2:51234 -> 10.10.2.2:80 [S] len=54 payload=0");
 }
 
 TEST(Decode, Udp) {
     const Packet p = decode(kUdpFrame);
-    EXPECT_EQ(p.error, DecodeError::None);
+    EXPECT_EQ(p.error, ParseError::None);
     ASSERT_TRUE(p.udp);
-    EXPECT_EQ(p.udp->src_port, 40000);
-    EXPECT_EQ(p.udp->dst_port, 9999);
-    EXPECT_EQ(p.udp->length, 13);
-    EXPECT_EQ(p.udp->payload_len, 5U);
+    EXPECT_EQ(p.udp->src_port(), 40000);
+    EXPECT_EQ(p.udp->dst_port(), 9999);
+    EXPECT_EQ(p.udp->length(), 13);
+    EXPECT_EQ(p.payload_len, 5U);
     EXPECT_EQ(line(kUdpFrame),
               "1731220000.123456 IPv4 UDP 10.10.1.2:40000 -> 10.10.2.2:9999 len=47 payload=5");
 }
@@ -125,7 +125,7 @@ TEST(Decode, TruncatedIpv4Header) {
     // Ethernet says IPv4, but only 10 of the 20 header bytes made it.
     const Bytes frame(kSynFrame.begin(), kSynFrame.begin() + 14 + 10);
     const Packet p = decode(frame);
-    EXPECT_EQ(p.error, DecodeError::TruncatedIpv4);
+    EXPECT_EQ(p.error, ParseError::TruncatedIpv4);
     EXPECT_FALSE(p.ipv4);
     EXPECT_EQ(line(frame), "1731220000.123456 ETH ethertype=0x0800 ERR=truncated-ipv4 len=24");
 }
@@ -135,63 +135,65 @@ TEST(Decode, NonIpv4EthertypeIsReportedNotParsed) {
     Bytes arp = ethernet(0x0806);
     arp.resize(arp.size() + 28, 0);
     const Packet p = decode(arp);
-    EXPECT_EQ(p.error, DecodeError::UnsupportedEthertype);
-    EXPECT_EQ(p.ethertype, 0x0806);
+    EXPECT_EQ(p.error, ParseError::UnsupportedEthertype);
+    ASSERT_TRUE(p.eth);
+    EXPECT_EQ(p.eth->ethertype(), 0x0806);
     EXPECT_FALSE(p.ipv4);
     EXPECT_EQ(line(arp), "1731220000.123456 ETH ethertype=0x0806 len=42");
 }
 
 TEST(Decode, ShorterThanEthernetHeader) {
     const Bytes runt(kSynFrame.begin(), kSynFrame.begin() + 13);
-    EXPECT_EQ(decode(runt).error, DecodeError::TruncatedEthernet);
-    EXPECT_EQ(decode(Bytes{}).error, DecodeError::TruncatedEthernet);
+    EXPECT_EQ(decode(runt).error, ParseError::TruncatedEthernet);
+    EXPECT_EQ(decode(Bytes{}).error, ParseError::TruncatedEthernet);
     EXPECT_EQ(line(runt), "1731220000.123456 ERR=truncated-ethernet len=13");
 }
 
 TEST(Decode, WrongIpVersion) {
     Bytes frame = kSynFrame;
     frame[14] = 0x65;  // version 6 inside an IPv4 ethertype
-    EXPECT_EQ(decode(frame).error, DecodeError::BadIpVersion);
+    EXPECT_EQ(decode(frame).error, ParseError::BadIpVersion);
 }
 
 TEST(Decode, IhlBelowMinimum) {
     Bytes frame = kSynFrame;
     frame[14] = 0x44;  // IHL 4 = 16 bytes, smaller than the fixed header
-    EXPECT_EQ(decode(frame).error, DecodeError::BadIpHeaderLength);
+    EXPECT_EQ(decode(frame).error, ParseError::BadIpHeaderLength);
 }
 
 TEST(Decode, IpOptionsCutOff) {
     Bytes frame = kSynFrame;
     frame[14] = 0x4f;  // IHL 15 = 60-byte header, but only 40 bytes of IP follow
     frame[17] = 60;    // total length 60 so only truncation is wrong
-    EXPECT_EQ(decode(frame).error, DecodeError::TruncatedIpv4);
+    EXPECT_EQ(decode(frame).error, ParseError::TruncatedIpv4);
 }
 
 TEST(Decode, TruncatedTcpHeader) {
     const Bytes frame(kSynFrame.begin(), kSynFrame.end() - 5);  // 15 of 20 TCP bytes
     const Packet p = decode(frame);
-    EXPECT_EQ(p.error, DecodeError::TruncatedTcp);
+    EXPECT_EQ(p.error, ParseError::TruncatedTcp);
     ASSERT_TRUE(p.ipv4);  // the IP layer was fine and is still reported
     EXPECT_FALSE(p.tcp);
-    EXPECT_EQ(line(frame),
-              "1731220000.123456 IPv4 TCP 10.10.1.2 -> 10.10.2.2 ERR=truncated-tcp len=49");
+    EXPECT_EQ(
+        line(frame),
+        "1731220000.123456 IPv4 TCP 10.10.1.2 -> 10.10.2.2 ERR=truncated-tcp len=49 ip-trunc");
 }
 
 TEST(Decode, TcpDataOffsetTooSmall) {
     Bytes frame = kSynFrame;
     frame[14 + 20 + 12] = 0x40;  // data offset 4
-    EXPECT_EQ(decode(frame).error, DecodeError::BadTcpHeaderLength);
+    EXPECT_EQ(decode(frame).error, ParseError::BadTcpHeaderLength);
 }
 
 TEST(Decode, UdpLengthFieldTooSmall) {
     Bytes frame = kUdpFrame;
     frame[14 + 20 + 5] = 4;  // UDP length 4 < 8-byte header
-    EXPECT_EQ(decode(frame).error, DecodeError::BadUdpLength);
+    EXPECT_EQ(decode(frame).error, ParseError::BadUdpLength);
 }
 
 TEST(Decode, TruncatedIcmp) {
     const Bytes frame(kIcmpFrame.begin(), kIcmpFrame.begin() + 14 + 20 + 1);
-    EXPECT_EQ(decode(frame).error, DecodeError::TruncatedIcmp);
+    EXPECT_EQ(decode(frame).error, ParseError::TruncatedIcmp);
 }
 
 TEST(Decode, EthernetPaddingIsNotPayload) {
@@ -199,14 +201,14 @@ TEST(Decode, EthernetPaddingIsNotPayload) {
     frame.resize(60, 0);  // pad to the 60-byte Ethernet minimum
     const Packet p = decode(frame);
     ASSERT_TRUE(p.udp);
-    EXPECT_EQ(p.udp->payload_len, 5U);  // from the IP/UDP lengths, not the frame size
+    EXPECT_EQ(p.payload_len, 5U);  // from the IP/UDP lengths, not the frame size
 }
 
 TEST(Decode, LaterFragmentHasNoTransportHeader) {
     Bytes frame = kUdpFrame;
     frame[14 + 7] = 0xb9;  // fragment offset 185 * 8 = 1480 bytes
     const Packet p = decode(frame);
-    EXPECT_EQ(p.error, DecodeError::None);
+    EXPECT_EQ(p.error, ParseError::None);
     EXPECT_FALSE(p.udp);
     EXPECT_EQ(line(frame), "1731220000.123456 IPv4 UDP 10.10.1.2 -> 10.10.2.2 frag=1480 len=47");
 }

@@ -69,51 +69,78 @@ std::string endpoint(std::uint32_t addr, std::uint16_t port) {
     return format_ipv4(addr) + ":" + std::to_string(port);
 }
 
+std::string annotations(const PacketMeta& meta, const Packet& pkt) {
+    std::string out;
+    std::string vlans;
+    if (meta.stripped_vlan) vlans = std::to_string(*meta.stripped_vlan);
+    if (pkt.eth) {
+        for (std::size_t i = 0; i < pkt.eth->vlan_count(); ++i) {
+            vlans += (vlans.empty() ? "" : ",") + std::to_string(pkt.eth->vlan_id(i));
+        }
+    }
+    if (!vlans.empty()) out += " vlan=" + vlans;
+    if (pkt.ipv4) {
+        if (!pkt.ipv4->options().empty()) {
+            out += " ipopts=" + std::to_string(pkt.ipv4->options().size());
+        }
+        if (pkt.ip_truncated) out += " ip-trunc";
+    }
+    if (pkt.ip_checksum != ChecksumStatus::NotChecked) {
+        out += std::string(" ipcsum=") + to_string(pkt.ip_checksum);
+    }
+    if (pkt.l4_checksum != ChecksumStatus::NotChecked) {
+        out += std::string(" l4csum=") + to_string(pkt.l4_checksum);
+    }
+    return out;
+}
+
 }  // namespace
 
-std::string format_packet_line(const PcapRecord& rec, TimestampResolution res, const Packet& pkt) {
-    std::string line = format_timestamp(rec.ts_sec, rec.ts_frac, res);
-    const std::string len = " len=" + std::to_string(rec.orig_len);
+std::string format_packet_line(const PacketMeta& meta, const Packet& pkt) {
+    std::string line = format_timestamp(meta.ts_sec, meta.ts_frac, meta.resolution);
+    const std::string len = " len=" + std::to_string(meta.wire_len);
+    const std::string extra = annotations(meta, pkt);
+    const std::string err =
+        pkt.error == ParseError::None ? std::string() : std::string(" ERR=") + to_string(pkt.error);
 
-    if (pkt.error == DecodeError::TruncatedEthernet) {
-        return line + " ERR=" + to_string(pkt.error) + len;
-    }
+    if (!pkt.eth) return line + err + len + extra;  // not even an Ethernet header
     if (!pkt.ipv4) {
-        const bool unsupported = pkt.error == DecodeError::UnsupportedEthertype;
-        return line + " ETH ethertype=" + hex16(pkt.ethertype) +
-               (unsupported ? std::string() : std::string(" ERR=") + to_string(pkt.error)) + len;
+        const bool unsupported = pkt.error == ParseError::UnsupportedEthertype;
+        return line + " ETH ethertype=" + hex16(pkt.eth->ethertype()) + (unsupported ? "" : err) +
+               len + extra;
     }
 
-    const Ipv4Header& ip = *pkt.ipv4;
+    const Ipv4View& ip = *pkt.ipv4;
     line += " IPv4 ";
-    if (const char* name = protocol_name(ip.protocol)) {
+    if (const char* name = protocol_name(ip.protocol())) {
         line += name;
     } else {
-        line += "proto=" + std::to_string(ip.protocol);
+        line += "proto=" + std::to_string(ip.protocol());
     }
 
     if (pkt.tcp) {
-        line += " " + endpoint(ip.src, pkt.tcp->src_port) + " -> " +
-                endpoint(ip.dst, pkt.tcp->dst_port) + " [" + format_tcp_flags(pkt.tcp->flags) + "]";
+        line += " " + endpoint(ip.src(), pkt.tcp->src_port()) + " -> " +
+                endpoint(ip.dst(), pkt.tcp->dst_port()) + " [" +
+                format_tcp_flags(pkt.tcp->flags()) + "]";
     } else if (pkt.udp) {
-        line += " " + endpoint(ip.src, pkt.udp->src_port) + " -> " +
-                endpoint(ip.dst, pkt.udp->dst_port);
+        line += " " + endpoint(ip.src(), pkt.udp->src_port()) + " -> " +
+                endpoint(ip.dst(), pkt.udp->dst_port());
     } else {
-        line += " " + format_ipv4(ip.src) + " -> " + format_ipv4(ip.dst);
+        line += " " + format_ipv4(ip.src()) + " -> " + format_ipv4(ip.dst());
         if (pkt.icmp) {
-            line += " type=" + std::to_string(pkt.icmp->type) +
-                    " code=" + std::to_string(pkt.icmp->code);
+            line += " type=" + std::to_string(pkt.icmp->type()) +
+                    " code=" + std::to_string(pkt.icmp->code());
         }
-        if (ip.frag_offset != 0) line += " frag=" + std::to_string(ip.frag_offset * 8U);
+    }
+    if (ip.is_fragment()) {
+        line += " frag=" + std::to_string(ip.frag_offset()) + (ip.more_fragments() ? "+" : "");
     }
 
-    if (pkt.error != DecodeError::None) line += std::string(" ERR=") + to_string(pkt.error);
-    line += len;
-    if (pkt.error == DecodeError::None) {
-        if (pkt.tcp) line += " payload=" + std::to_string(pkt.tcp->payload_len);
-        if (pkt.udp) line += " payload=" + std::to_string(pkt.udp->payload_len);
+    line += err + len;
+    if (pkt.error == ParseError::None && (pkt.tcp || pkt.udp)) {
+        line += " payload=" + std::to_string(pkt.payload_len);
     }
-    return line;
+    return line + extra;
 }
 
 }  // namespace netguard

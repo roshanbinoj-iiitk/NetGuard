@@ -1,135 +1,121 @@
+#include "netguard/checksum.hpp"
 #include "netguard/packet.hpp"
 
 namespace netguard {
 namespace {
 
-constexpr std::size_t kEthernetHeaderLen = 14;
-constexpr std::size_t kIpv4MinHeaderLen = 20;
-constexpr std::size_t kTcpMinHeaderLen = 20;
-constexpr std::size_t kUdpHeaderLen = 8;
-
-// Each decoder fills its header into `pkt` and returns the error that stopped
-// it (or None). Fields are read with explicit big-endian, bounds-checked
-// accessors (FieldReader over a ByteView); nothing is ever cast onto a struct.
-
-DecodeError decode_tcp(ByteView seg, std::uint32_t l4_len, Packet& pkt) {
-    FieldReader r(seg);
-    TcpHeader tcp;
-    tcp.src_port = r.be16(0);
-    tcp.dst_port = r.be16(2);
-    tcp.header_len = static_cast<std::uint8_t>((r.u8(12) >> 4U) * 4U);  // data offset
-    tcp.flags = r.u8(13);
-    if (!r.ok() || !seg.has(0, kTcpMinHeaderLen)) return DecodeError::TruncatedTcp;
-    if (tcp.header_len < kTcpMinHeaderLen) return DecodeError::BadTcpHeaderLength;
-    tcp.payload_len = l4_len >= tcp.header_len ? l4_len - tcp.header_len : 0;
-    pkt.tcp = tcp;
-    // Options are not parsed yet, but they must be present in the capture.
-    return seg.has(0, tcp.header_len) ? DecodeError::None : DecodeError::TruncatedTcp;
-}
-
-DecodeError decode_udp(ByteView dgram, std::uint32_t l4_len, Packet& pkt) {
-    FieldReader r(dgram);
-    UdpHeader udp;
-    udp.src_port = r.be16(0);
-    udp.dst_port = r.be16(2);
-    udp.length = r.be16(4);
-    if (!r.ok() || !dgram.has(0, kUdpHeaderLen)) return DecodeError::TruncatedUdp;
-    if (udp.length < kUdpHeaderLen) return DecodeError::BadUdpLength;
-    // Like tcpdump: trust the smaller of the UDP and IP lengths.
-    const std::uint32_t len = udp.length < l4_len ? udp.length : l4_len;
-    udp.payload_len = len >= kUdpHeaderLen ? len - static_cast<std::uint32_t>(kUdpHeaderLen) : 0;
-    pkt.udp = udp;
-    return DecodeError::None;
-}
-
-DecodeError decode_icmp(ByteView msg, Packet& pkt) {
-    FieldReader r(msg);
-    const IcmpHeader icmp{r.u8(0), r.u8(1)};  // type, code: all we print in week 1
-    if (!r.ok()) return DecodeError::TruncatedIcmp;
-    pkt.icmp = icmp;
-    return DecodeError::None;
-}
-
-DecodeError decode_ipv4(ByteView ip, Packet& pkt) {
-    FieldReader r(ip);
-    const std::uint8_t ver_ihl = r.u8(0);
-    Ipv4Header h;
-    h.header_len = static_cast<std::uint8_t>((ver_ihl & 0x0FU) * 4U);  // IHL is in 32-bit words
-    h.total_len = r.be16(2);
-    h.frag_offset = static_cast<std::uint16_t>(r.be16(6) & 0x1FFFU);  // low 13 bits
-    h.ttl = r.u8(8);
-    h.protocol = r.u8(9);
-    h.src = r.be32(12);
-    h.dst = r.be32(16);
-    if (!r.ok()) return DecodeError::TruncatedIpv4;  // fixed 20-byte header incomplete
-    if ((ver_ihl >> 4U) != 4) return DecodeError::BadIpVersion;
-    pkt.ipv4 = h;
-    if (h.header_len < kIpv4MinHeaderLen || h.total_len < h.header_len) {
-        return DecodeError::BadIpHeaderLength;
+void verify_l4_checksum(const Ipv4View& ip, ByteView segment, std::uint16_t field,
+                        const DecodeOptions& opt, Packet& pkt) {
+    if (opt.checksum_offloaded) {
+        pkt.l4_checksum = ChecksumStatus::Offloaded;
+    } else if (ip.is_fragment() || !ip.captured_all()) {
+        pkt.l4_checksum = ChecksumStatus::Unverifiable;  // covers bytes we don't have
+    } else if (pkt.udp && field == 0) {
+        pkt.l4_checksum = ChecksumStatus::Absent;
+    } else {
+        const bool ok = ipv4_l4_checksum(ip.src(), ip.dst(), ip.protocol(), segment) == 0;
+        pkt.l4_checksum = ok ? ChecksumStatus::Good : ChecksumStatus::Bad;
     }
-    const auto l4 = ip.from(h.header_len);
-    if (!l4) return DecodeError::TruncatedIpv4;  // IP options cut off
+}
 
-    // Later fragments carry no transport header - stop at IP.
-    if (h.frag_offset != 0) return DecodeError::None;
+ParseError decode_transport(const Ipv4View& ip, const DecodeOptions& opt, Packet& pkt) {
+    // Later fragments start in the middle of the original datagram: there is
+    // no transport header to read. We flag fragments; we never reassemble.
+    if (ip.frag_offset() != 0) return ParseError::None;
 
-    // Use the IP total length, not the captured length: Ethernet may pad short
-    // frames, and padding is not payload.
-    const std::uint32_t l4_len = std::uint32_t{h.total_len} - h.header_len;
-    switch (h.protocol) {
-        case kProtoTcp:
-            return decode_tcp(*l4, l4_len, pkt);
-        case kProtoUdp:
-            return decode_udp(*l4, l4_len, pkt);
-        case kProtoIcmp:
-            return decode_icmp(*l4, pkt);
+    const ByteView l4 = ip.payload();
+    const std::uint32_t l4_len = ip.l4_len();
+    switch (ip.protocol()) {
+        case kProtoTcp: {
+            // A data offset larger than the IP payload is a lying header, not
+            // a short capture - check it before parse() calls it truncation.
+            const std::uint32_t doff = (l4.u8(12).value_or(0) >> 4U) * 4U;
+            if (l4.has(0, TcpView::kMinHeaderLen) && doff > l4_len) {
+                return ParseError::BadTcpHeaderLength;
+            }
+            const auto tcp = TcpView::parse(l4);
+            if (!tcp) return tcp.error();
+            pkt.tcp = tcp.value();
+            pkt.payload_len = l4_len - static_cast<std::uint32_t>(pkt.tcp->header_len());
+            if (opt.verify_checksums) verify_l4_checksum(ip, l4, pkt.tcp->checksum(), opt, pkt);
+            return ParseError::None;
+        }
+        case kProtoUdp: {
+            const auto udp = UdpView::parse(l4);
+            if (!udp) return udp.error();
+            pkt.udp = udp.value();
+            // Like tcpdump: trust the smaller of the UDP and IP lengths.
+            const std::uint32_t len = pkt.udp->length() < l4_len ? pkt.udp->length() : l4_len;
+            pkt.payload_len =
+                len >= UdpView::kHeaderLen ? len - std::uint32_t{UdpView::kHeaderLen} : 0;
+            if (opt.verify_checksums) verify_l4_checksum(ip, l4, pkt.udp->checksum(), opt, pkt);
+            return ParseError::None;
+        }
+        case kProtoIcmp: {
+            const auto icmp = IcmpView::parse(l4);
+            if (!icmp) return icmp.error();
+            pkt.icmp = icmp.value();
+            return ParseError::None;
+        }
         default:
-            return DecodeError::None;  // valid IPv4, protocol we don't parse yet
+            return ParseError::None;  // valid IPv4, protocol we don't parse yet
     }
 }
 
 }  // namespace
 
-Packet decode_ethernet(ByteView frame) noexcept {
+Packet decode_ethernet(ByteView frame, const DecodeOptions& opt) noexcept {
     Packet pkt;
-    // Bytes 0-5 dst MAC, 6-11 src MAC, 12-13 ethertype, then the payload.
-    FieldReader r(frame);
-    pkt.ethertype = r.be16(12);
-    const auto payload = frame.from(kEthernetHeaderLen);
-    if (!r.ok() || !payload) {
-        pkt.error = DecodeError::TruncatedEthernet;
-    } else if (pkt.ethertype != kEthertypeIpv4) {
-        pkt.error = DecodeError::UnsupportedEthertype;
-    } else {
-        pkt.error = decode_ipv4(*payload, pkt);
+    const auto eth = EthernetView::parse(frame);
+    if (!eth) {
+        pkt.error = eth.error();
+        return pkt;
     }
+    pkt.eth = eth.value();
+    if (pkt.eth->ethertype() != kEthertypeIpv4) {
+        pkt.error = ParseError::UnsupportedEthertype;
+        return pkt;
+    }
+
+    const auto ip = Ipv4View::parse(pkt.eth->payload());
+    if (!ip) {
+        pkt.error = ip.error();
+        return pkt;
+    }
+    pkt.ipv4 = ip.value();
+    const Ipv4View& v = *pkt.ipv4;
+
+    // A header that claims more bytes than were on the wire is lying.
+    // Fewer bytes *captured* than claimed is just snaplen at work.
+    if (opt.wire_len != 0 && pkt.eth->header_len() + v.total_len() > opt.wire_len) {
+        pkt.error = ParseError::BadIpTotalLength;
+        return pkt;
+    }
+    pkt.ip_truncated = !v.captured_all();
+    if (opt.verify_checksums) {
+        // The IPv4 header checksum is always computed in software, so it is
+        // checkable even when L4 checksums are offloaded.
+        pkt.ip_checksum =
+            internet_checksum(v.header()) == 0 ? ChecksumStatus::Good : ChecksumStatus::Bad;
+    }
+    pkt.error = decode_transport(v, opt, pkt);
     return pkt;
 }
 
-const char* to_string(DecodeError e) noexcept {
-    switch (e) {
-        case DecodeError::None:
+const char* to_string(ChecksumStatus s) noexcept {
+    switch (s) {
+        case ChecksumStatus::NotChecked:
+            return "unchecked";
+        case ChecksumStatus::Good:
+            return "ok";
+        case ChecksumStatus::Bad:
+            return "bad";
+        case ChecksumStatus::Offloaded:
+            return "offload";
+        case ChecksumStatus::Unverifiable:
+            return "partial";
+        case ChecksumStatus::Absent:
             return "none";
-        case DecodeError::TruncatedEthernet:
-            return "truncated-ethernet";
-        case DecodeError::UnsupportedEthertype:
-            return "unsupported-ethertype";
-        case DecodeError::TruncatedIpv4:
-            return "truncated-ipv4";
-        case DecodeError::BadIpVersion:
-            return "bad-ip-version";
-        case DecodeError::BadIpHeaderLength:
-            return "bad-ip-header-length";
-        case DecodeError::TruncatedTcp:
-            return "truncated-tcp";
-        case DecodeError::BadTcpHeaderLength:
-            return "bad-tcp-header-length";
-        case DecodeError::TruncatedUdp:
-            return "truncated-udp";
-        case DecodeError::BadUdpLength:
-            return "bad-udp-length";
-        case DecodeError::TruncatedIcmp:
-            return "truncated-icmp";
     }
     return "unknown";
 }

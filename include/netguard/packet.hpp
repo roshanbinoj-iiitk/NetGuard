@@ -4,85 +4,58 @@
 #include <optional>
 
 #include "netguard/byte_view.hpp"
+#include "netguard/headers.hpp"
+#include "netguard/parse_result.hpp"
 
 namespace netguard {
 
-inline constexpr std::uint16_t kEthertypeIpv4 = 0x0800;
-inline constexpr std::uint8_t kProtoIcmp = 1;
-inline constexpr std::uint8_t kProtoTcp = 6;
-inline constexpr std::uint8_t kProtoUdp = 17;
-
-// TCP flag bits (byte 13 of the TCP header).
-inline constexpr std::uint8_t kTcpFin = 0x01;
-inline constexpr std::uint8_t kTcpSyn = 0x02;
-inline constexpr std::uint8_t kTcpRst = 0x04;
-inline constexpr std::uint8_t kTcpPsh = 0x08;
-inline constexpr std::uint8_t kTcpAck = 0x10;
-inline constexpr std::uint8_t kTcpUrg = 0x20;
-inline constexpr std::uint8_t kTcpEce = 0x40;
-inline constexpr std::uint8_t kTcpCwr = 0x80;
-
-/// Why decoding stopped early. A malformed packet still yields a Packet;
-/// the fields decoded before the problem stay filled in.
-enum class DecodeError {
-    None,
-    TruncatedEthernet,     ///< fewer than 14 bytes
-    UnsupportedEthertype,  ///< not IPv4 (ARP, IPv6, VLAN, ...) - not a bug, just out of scope
-    TruncatedIpv4,         ///< fewer bytes than the 20-byte minimum or than IHL says
-    BadIpVersion,          ///< version nibble is not 4
-    BadIpHeaderLength,     ///< IHL < 5 or total length < header length
-    TruncatedTcp,
-    BadTcpHeaderLength,  ///< data offset < 5
-    TruncatedUdp,
-    BadUdpLength,  ///< UDP length field < 8
-    TruncatedIcmp,
+/// Outcome of one checksum check.
+enum class ChecksumStatus : std::uint8_t {
+    NotChecked,  ///< verification is off, or the layer is absent
+    Good,
+    Bad,
+    Offloaded,     ///< the kernel says the NIC fills it in later (TP_STATUS_CSUMNOTREADY)
+    Unverifiable,  ///< not all covered bytes were captured, or it is a fragment
+    Absent,        ///< UDP checksum 0 = sender chose not to use one
 };
 
-/// Short machine-friendly name, e.g. "truncated-ipv4".
-const char* to_string(DecodeError e) noexcept;
+const char* to_string(ChecksumStatus s) noexcept;
 
-struct Ipv4Header {
-    std::uint8_t header_len = 0;    ///< IHL * 4, in bytes
-    std::uint16_t total_len = 0;    ///< header + payload, from the header itself
-    std::uint16_t frag_offset = 0;  ///< in 8-byte units; non-zero means "not the first fragment"
-    std::uint8_t ttl = 0;
-    std::uint8_t protocol = 0;
-    std::uint32_t src = 0;  ///< host-order value, e.g. 10.10.1.2 == 0x0a0a0102
-    std::uint32_t dst = 0;
+/// Knobs and capture facts the decoder needs beyond the bytes themselves.
+struct DecodeOptions {
+    bool verify_checksums = false;
+    /// Capture metadata: the kernel had not computed the L4 checksum yet
+    /// (checksum offload). Verifying it would only produce false alarms.
+    bool checksum_offloaded = false;
+    /// Bytes on the wire (pcap orig_len / tp_len), 0 if unknown. Lets the
+    /// decoder tell "header lies about its length" from "snaplen cut it".
+    std::uint32_t wire_len = 0;
 };
 
-struct TcpHeader {
-    std::uint16_t src_port = 0;
-    std::uint16_t dst_port = 0;
-    std::uint8_t header_len = 0;  ///< data offset * 4, in bytes
-    std::uint8_t flags = 0;
-    std::uint32_t payload_len = 0;  ///< bytes of application data (from IP total length)
-};
-
-struct UdpHeader {
-    std::uint16_t src_port = 0;
-    std::uint16_t dst_port = 0;
-    std::uint16_t length = 0;       ///< header + payload, from the header itself
-    std::uint32_t payload_len = 0;  ///< what tcpdump calls "length"
-};
-
-struct IcmpHeader {
-    std::uint8_t type = 0;
-    std::uint8_t code = 0;
-};
-
-/// Everything we learned about one Ethernet frame.
+/// Everything learned about one frame. Holds *views* into the frame bytes,
+/// so a Packet must not outlive the Frame it was decoded from.
 struct Packet {
-    std::uint16_t ethertype = 0;
-    std::optional<Ipv4Header> ipv4;
-    std::optional<TcpHeader> tcp;
-    std::optional<UdpHeader> udp;
-    std::optional<IcmpHeader> icmp;
-    DecodeError error = DecodeError::None;
+    std::optional<EthernetView> eth;
+    std::optional<Ipv4View> ipv4;
+    std::optional<TcpView> tcp;
+    std::optional<UdpView> udp;
+    std::optional<IcmpView> icmp;
+
+    ParseError error = ParseError::None;
+
+    /// Application bytes per the IP/TCP/UDP length fields (what tcpdump
+    /// calls "length"). Only meaningful when tcp or udp is set.
+    std::uint32_t payload_len = 0;
+    /// The IP datagram is longer than what was captured (snaplen).
+    bool ip_truncated = false;
+
+    ChecksumStatus ip_checksum = ChecksumStatus::NotChecked;
+    ChecksumStatus l4_checksum = ChecksumStatus::NotChecked;
 };
 
-/// Decode an Ethernet II frame and the IPv4/TCP/UDP/ICMP headers inside it.
-/// Never reads outside `frame` and never throws.
-Packet decode_ethernet(ByteView frame) noexcept;
+/// Decode an Ethernet frame (with up to two VLAN tags) and the
+/// IPv4/TCP/UDP/ICMP headers inside it. Never reads outside `frame`, never
+/// throws, never allocates.
+Packet decode_ethernet(ByteView frame, const DecodeOptions& options = {}) noexcept;
 
 }  // namespace netguard

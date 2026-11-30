@@ -11,7 +11,11 @@ include(GoogleTest)
 
 add_executable(netguard_tests
   test_byte_view.cpp
+  test_checksum.cpp
   test_decode.cpp
+  test_headers.cpp
+  test_live_capture.cpp
+  test_packet_source.cpp
   test_pcap_reader.cpp
   test_samples.cpp)
 target_link_libraries(netguard_tests PRIVATE netguard_core netguard_warnings GTest::gtest_main)

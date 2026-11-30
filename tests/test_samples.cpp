@@ -6,22 +6,27 @@
 
 #include "netguard/format.hpp"
 #include "netguard/packet.hpp"
-#include "netguard/pcap.hpp"
+#include "netguard/packet_source.hpp"
 
 using namespace netguard;
 
 namespace {
 
+// Same path as netguard-cli --pcap: PcapSource -> Frame -> decode -> format.
 std::vector<std::string> lines_for(const std::string& name) {
-    PcapReader r;
-    EXPECT_TRUE(r.open_file(std::string(NETGUARD_TEST_DATA_DIR) + "/" + name)) << r.error();
+    std::string error;
+    auto src = PcapSource::open(std::string(NETGUARD_TEST_DATA_DIR) + "/" + name, error);
+    EXPECT_TRUE(src) << error;
     std::vector<std::string> out;
-    PcapRecord rec;
-    PcapReader::Next n{};
-    while ((n = r.next(rec)) == PcapReader::Next::Record) {
-        out.push_back(format_packet_line(rec, r.header().resolution, decode_ethernet(rec.data)));
+    if (!src) return out;
+    Frame f;
+    PacketSource::Status s{};
+    while ((s = src->next(f)) == PacketSource::Status::Packet) {
+        DecodeOptions opt;
+        opt.wire_len = f.meta().wire_len;
+        out.push_back(format_packet_line(f.meta(), decode_ethernet(f.data(), opt)));
     }
-    EXPECT_EQ(n, PcapReader::Next::End) << r.error();
+    EXPECT_EQ(s, PacketSource::Status::End) << src->error();
     return out;
 }
 
@@ -52,4 +57,23 @@ TEST(Samples, Udp) {
     ASSERT_EQ(lines.size(), 6U);
     EXPECT_EQ(lines[0],
               "1794294554.372127 IPv4 UDP 10.10.1.2:35392 -> 10.10.2.2:9999 len=47 payload=5");
+}
+
+TEST(Samples, EdgeVlanOptionsFragments) {
+    // Week 2 lab capture on VLAN 100 (dumpcap: nanosecond timestamps).
+    const auto lines = lines_for("edge.pcap");
+    ASSERT_EQ(lines.size(), 18U);
+    EXPECT_EQ(lines[0], "1796059795.555962027 ETH ethertype=0x0806 len=46 vlan=100");
+    EXPECT_EQ(lines[2],  // ping -R: record-route option = 40 bytes of IP options
+              "1796059795.555991584 IPv4 ICMP 10.10.100.2 -> 10.10.100.1 type=8 code=0 len=142 "
+              "vlan=100 ipopts=40");
+    EXPECT_EQ(lines[6],  // 3000-byte ping, first fragment: ICMP header present
+              "1796059795.762046779 IPv4 ICMP 10.10.100.2 -> 10.10.100.1 type=8 code=0 frag=0+ "
+              "len=1518 vlan=100");
+    EXPECT_EQ(
+        lines[7],
+        "1796059795.762077423 IPv4 ICMP 10.10.100.2 -> 10.10.100.1 frag=1480+ len=1518 vlan=100");
+    EXPECT_EQ(
+        lines[8],
+        "1796059795.762080207 IPv4 ICMP 10.10.100.2 -> 10.10.100.1 frag=2960 len=86 vlan=100");
 }

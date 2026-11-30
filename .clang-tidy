@@ -1,5 +1,7 @@
 ---
 # Static analysis profile. Run with: clang-tidy -p build src/*.cpp
+# pro-type-union-access is off because the TPACKET_V3 kernel ABI structs
+# (linux/if_packet.h) are unions; we only read them after a memcpy.
 Checks: >
   -*,
   bugprone-*,
@@ -16,7 +18,8 @@ Checks: >
   -readability-function-cognitive-complexity,
   -cppcoreguidelines-pro-bounds-constant-array-index,
   -readability-braces-around-statements,
-  -performance-enum-size
+  -performance-enum-size,
+  -cppcoreguidelines-pro-type-union-access
 WarningsAsErrors: ''
 HeaderFilterRegex: '.*/include/netguard/.*'
 FormatStyle: file
