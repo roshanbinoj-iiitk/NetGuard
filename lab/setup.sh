@@ -33,8 +33,14 @@ ip -n fw     addr add 10.10.1.1/24 dev veth-fc; ip -n fw     link set veth-fc up
 ip -n fw     addr add 10.10.2.1/24 dev veth-fs; ip -n fw     link set veth-fs up
 ip -n server addr add 10.10.2.2/24 dev veth-s;  ip -n server link set veth-s  up
 
+# VLAN 100 between client and fw (week 2: 802.1Q-tagged frames on veth-fc).
+ip -n client link add link veth-c  name veth-c.100  type vlan id 100
+ip -n fw     link add link veth-fc name veth-fc.100 type vlan id 100
+ip -n client addr add 10.10.100.2/24 dev veth-c.100;  ip -n client link set veth-c.100  up
+ip -n fw     addr add 10.10.100.1/24 dev veth-fc.100; ip -n fw     link set veth-fc.100 up
+
 ip -n client route add default via 10.10.1.1
 ip -n server route add default via 10.10.2.1
 ip netns exec fw sysctl -qw net.ipv4.ip_forward=1
 
-echo "lab up: client 10.10.1.2 <-> fw (10.10.1.1 | 10.10.2.1) <-> server 10.10.2.2"
+echo "lab up: client 10.10.1.2 <-> fw (10.10.1.1 | 10.10.2.1) <-> server 10.10.2.2; vlan 100: 10.10.100.2 <-> 10.10.100.1"

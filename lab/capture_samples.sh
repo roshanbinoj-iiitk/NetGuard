@@ -10,6 +10,15 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="$(realpath -m "${1:-$HERE/samples}")"
 TCPDUMP="${TCPDUMP:-tcpdump}"
+# Without tcpdump, fall back to Wireshark's dumpcap (same libpcap, pcap output;
+# note dumpcap writes nanosecond timestamps).
+capture_cmd() {  # capture_cmd OUTFILE FILTER -> sets the array CMD
+    if command -v "$TCPDUMP" >/dev/null; then
+        CMD=("$TCPDUMP" -i veth-fc -nn -U -Z root -w "$1" "$2")
+    else
+        CMD=(dumpcap -q -i veth-fc -F pcap -w "$1" -f "$2")
+    fi
+}
 mkdir -p "$OUT"
 
 # Targets on the server: a tiny HTTP site and a UDP echo service on 9999.
@@ -31,7 +40,10 @@ for _ in $(seq 50); do ip netns exec client curl -s -o /dev/null http://10.10.2.
 # capture NAME BPF-FILTER COMMAND... : record only the traffic COMMAND makes.
 capture() {
     local name=$1 filter=$2; shift 2
-    ip netns exec fw "$TCPDUMP" -i veth-fc -nn -U -Z root -w "$OUT/$name.pcap" "$filter" 2>/dev/null &
+    capture_cmd "$OUT/$name.pcap" "$filter"
+    # `ip netns exec` execs the capturer itself, so $! is its PID and the
+    # SIGINT below reaches it directly.
+    ip netns exec fw "${CMD[@]}" 2>/dev/null &
     local cap=$!
     sleep 1                      # let tcpdump attach before traffic starts
     ip netns exec client "$@" >/dev/null
@@ -50,3 +62,7 @@ for msg in (b"hello", b"netguard week 1", b"x" * 100):
     s.sendto(msg, ("10.10.2.2", 9999))
     s.recvfrom(2048)
 '
+
+# Week 2 edge cases, all on VLAN 100: IPv4 options (ping -R records the
+# route in an IP option) and fragments (3000-byte pings > 1500-byte MTU).
+capture edge     "vlan"          bash -c 'ping -c 2 -i 0.2 -R 10.10.100.1; ping -c 2 -i 0.2 -s 3000 10.10.100.1'
