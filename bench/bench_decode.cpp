@@ -2,7 +2,7 @@
 // that disk and capture costs are excluded: this measures the parser alone.
 //
 // The workload is every frame of tests/data/*.pcap (ICMP, a full TCP/HTTP
-// conversation, UDP, VLAN + IP options + fragments, ARP): 54 frames, 14 to
+// conversation, UDP, VLAN + IP options + fragments, ARP): 45 frames, 46 to
 // 1518 bytes, cycled round-robin.
 #include <benchmark/benchmark.h>
 
